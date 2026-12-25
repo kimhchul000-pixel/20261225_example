@@ -115,29 +115,43 @@
   function topicToHost(code) { return `${MQTT_PREFIX}${code}/toHost`; }
   function topicFromHost(code) { return `${MQTT_PREFIX}${code}/fromHost`; }
   function topicToPlayer(code, pid) { return `${MQTT_PREFIX}${code}/to/${pid}`; }
+  function topicDraw(code) { return `${MQTT_PREFIX}${code}/draw`; }
 
   let lastSnapPubAt = 0;
   let lastSnapPhase = null;
+  let lastInputPubAt = 0;
+  let pendingInputMsg = null;
+  let pendingInputTimer = null;
 
-  function isVolatileSnapshot(msg) {
-    if (!msg) return false;
-    if (msg.type === 'HOST_PING' || msg.type === 'PING') return true;
-    if (msg.type === 'GAME_MSG' && msg.data && typeof msg.data === 'object') {
-      const t = msg.data.t;
-      if (t === 'state' || t === 'snap' || t === 's' || t === 'tick' || t === 'board' || t === 'boards') {
-        const ph = msg.data.phase || msg.data.p || null;
-        if (ph !== null && ph !== lastSnapPhase) {
-          lastSnapPhase = ph;
-          return false; // phase transition -> send immediately with QoS 1
+  function classifyBroadcast(msg) {
+    if (!msg) return 'critical';
+    if (msg.type === 'HOST_PING') return 'fast';
+    if (msg.type === 'DRAW_STROKE' || msg.type === 'DRAW_STROKES') return 'fast';
+    if (msg.type === 'GAME_MSG' && activePlugin !== 'yut' && msg.data && typeof msg.data === 'object') {
+      const d = msg.data;
+      const t = d.t;
+      if (t === 's' || t === 'st' || t === 'snap' || t === 'state' || t === 'tick' || t === 'boards') {
+        const ph = (typeof d.phase === 'string') ? d.phase : (typeof d.ph === 'string' ? d.ph : null);
+        if ((ph !== null && ph !== lastSnapPhase) || d.m || d.snap) {
+          if (ph !== null) lastSnapPhase = ph;
+          return 'critical';
         }
-        return true;
+        if (d.hk || (Array.isArray(d.ev) && d.ev.length > 0)) {
+          return 'fast';
+        }
+        return 'snap';
       }
     }
+    return 'critical';
+  }
+
+  function isVolatileInput(msg) {
+    if (!msg) return false;
+    if (msg.type === 'PING' || msg.type === 'DRAW_STROKE' || msg.type === 'DRAW_STROKES') return true;
     if (msg.type === 'GAME_INPUT' && msg.data && typeof msg.data === 'object') {
       const t = msg.data.t;
-      if (t === 'in' || t === 'input' || t === 'move' || t === 'pos' || t === 'steer' || t === 'board') {
-        return true;
-      }
+      if (t === 'in' || t === 'board') return true;
+      if (t === 'move' && activePlugin === 'hockey') return true;
     }
     return false;
   }
@@ -153,9 +167,13 @@
     clearInterval(netHeartbeatTimer);
     clearInterval(netJoinRetryTimer);
     clearTimeout(netJoinTimeout);
+    clearTimeout(pendingInputTimer);
     netHeartbeatTimer = null;
     netJoinRetryTimer = null;
     netJoinTimeout = null;
+    pendingInputTimer = null;
+    pendingInputMsg = null;
+    lastSnapPhase = null;
     if (state.mqtt) {
       try { state.mqtt.end(true); } catch (_) {}
       state.mqtt = null;
@@ -174,21 +192,49 @@
   function sendToHost(msg) {
     if (state.isHost) {
       handleHostMessage(state.myId, msg);
-    } else if (state.mqtt && state.mqtt.connected) {
-      const qos = isVolatileSnapshot(msg) ? 0 : 1;
-      mqttPub(topicToHost(state.roomCode), { s: state.myId, m: msg }, qos);
+      return;
+    }
+    if (!state.mqtt || !state.mqtt.connected) return;
+    if (!isVolatileInput(msg)) {
+      mqttPub(topicToHost(state.roomCode), { s: state.myId, m: msg }, 1);
+      return;
+    }
+    const now = performance.now();
+    const wait = 45 - (now - lastInputPubAt);
+    if (wait <= 0) {
+      lastInputPubAt = now;
+      pendingInputMsg = null;
+      clearTimeout(pendingInputTimer);
+      pendingInputTimer = null;
+      mqttPub(topicToHost(state.roomCode), { s: state.myId, m: msg }, 0);
+    } else {
+      pendingInputMsg = msg;
+      if (!pendingInputTimer) {
+        pendingInputTimer = setTimeout(() => {
+          pendingInputTimer = null;
+          if (pendingInputMsg && state.mqtt && state.mqtt.connected) {
+            const toSend = pendingInputMsg;
+            pendingInputMsg = null;
+            lastInputPubAt = performance.now();
+            mqttPub(topicToHost(state.roomCode), { s: state.myId, m: toSend }, 0);
+          }
+        }, wait);
+      }
     }
   }
 
   function broadcast(msg) {
     if (!state.isHost) return;
-    const isSnap = isVolatileSnapshot(msg);
-    if (isSnap) {
+    const cls = classifyBroadcast(msg);
+    if (cls === 'snap') {
       const now = performance.now();
-      if (now - lastSnapPubAt >= 55) {
+      if (now - lastSnapPubAt >= 50) {
         lastSnapPubAt = now;
         mqttPub(topicFromHost(state.roomCode), msg, 0);
       }
+    } else if (cls === 'fast') {
+      lastSnapPubAt = performance.now();
+      mqttPub(topicFromHost(state.roomCode), msg, 0);
     } else {
       mqttPub(topicFromHost(state.roomCode), msg, 1);
     }
@@ -199,8 +245,8 @@
     if (playerId === state.myId) {
       handleClientMessage(msg);
     } else if (state.isHost) {
-      const qos = isVolatileSnapshot(msg) ? 0 : 1;
-      mqttPub(topicToPlayer(state.roomCode, playerId), msg, qos);
+      const cls = classifyBroadcast(msg);
+      mqttPub(topicToPlayer(state.roomCode, playerId), msg, cls === 'critical' ? 1 : 0);
     }
   }
 
@@ -262,7 +308,7 @@
     client.on('connect', () => {
       clearTimeout(netJoinTimeout);
       setConnDot(true);
-      client.subscribe(topicToHost(code), { qos: 1 }, () => {
+      client.subscribe([topicToHost(code), topicDraw(code)], { qos: 1 }, () => {
         if (!openedOnce) {
           openedOnce = true;
           state.joined = true;
@@ -281,22 +327,28 @@
           clearInterval(netHeartbeatTimer);
           netHeartbeatTimer = setInterval(() => {
             if (!state.isHost || !state.mqtt || !state.mqtt.connected) return;
-            mqttPub(topicFromHost(code), { type: 'HOST_PING' });
+            mqttPub(topicFromHost(code), { type: 'HOST_PING', screen: state.screen });
             const now = Date.now();
             const stale = state.players
               .filter((p) => !p.isHost && state.lastSeen[p.id] && now - state.lastSeen[p.id] > 35000)
               .map((p) => p.id);
             stale.forEach((pid) => hostRemovePlayer(pid));
-          }, 5000);
+          }, 3000);
         } else {
           syncPlayers();
         }
       });
     });
 
-    client.on('message', (_topic, payloadBuf) => {
+    client.on('message', (topic, payloadBuf) => {
       let env;
       try { env = JSON.parse(payloadBuf.toString()); } catch (_) { return; }
+      if (topic === topicDraw(code)) {
+        if (env && env.f !== state.myId && Array.isArray(env.b)) {
+          drawBatchOnCanvas(env.b);
+        }
+        return;
+      }
       if (!env || !env.s || !env.m) return;
       const senderId = env.s;
       const data = env.m;
@@ -414,7 +466,7 @@
 
     client.on('connect', () => {
       setConnDot(true);
-      client.subscribe([topicFromHost(code), topicToPlayer(code, myId)], { qos: 1 }, () => {
+      client.subscribe([topicFromHost(code), topicToPlayer(code, myId), topicDraw(code)], { qos: 1 }, () => {
         if (!state.joined) {
           sendJoin();
           clearInterval(netJoinRetryTimer);
@@ -424,7 +476,7 @@
               return;
             }
             sendJoin();
-          }, 700);
+          }, 600);
         } else {
           mqttPub(topicToHost(code), {
             s: myId,
@@ -434,13 +486,24 @@
       });
     });
 
-    client.on('message', (_topic, payloadBuf) => {
+    client.on('message', (topic, payloadBuf) => {
       let data;
       try { data = JSON.parse(payloadBuf.toString()); } catch (_) { return; }
       if (!data) return;
 
+      if (topic === topicDraw(code)) {
+        if (data.f !== state.myId && Array.isArray(data.b)) {
+          drawBatchOnCanvas(data.b);
+        }
+        return;
+      }
+
       if (data.type === 'HOST_PING') {
         setConnDot(true);
+        if (state.joined && data.screen === 'lobby' && state.screen !== 'lobby') {
+          clearAllTimers();
+          showScreen('lobby');
+        }
         return;
       }
       if (data.type === 'HOST_LEFT') {
@@ -528,6 +591,12 @@
     clearTimeout(reactionWaitTimeout);
     clearInterval(drawHostTimer);
     clearInterval(drawUiTimer);
+    clearTimeout(drawFlushTimer);
+    drawFlushTimer = null;
+    drawOutQueue = [];
+    clearTimeout(pendingInputTimer);
+    pendingInputTimer = null;
+    pendingInputMsg = null;
   }
 
   function getJoinUrl() {
@@ -1275,6 +1344,39 @@
   let brushSize = 4;
   let isEraser = false;
   let canIDraw = false;
+  let drawOutQueue = [];
+  let drawFlushTimer = null;
+
+  function flushDrawQueue() {
+    clearTimeout(drawFlushTimer);
+    drawFlushTimer = null;
+    if (drawOutQueue.length === 0) return;
+    const batch = drawOutQueue;
+    drawOutQueue = [];
+    if (state.mqtt && state.mqtt.connected && state.roomCode) {
+      mqttPub(topicDraw(state.roomCode), { f: state.myId, b: batch }, 0);
+    }
+  }
+
+  function queueDrawSeg(s) {
+    const r3 = (v) => Math.round(v * 1000) / 1000;
+    drawOutQueue.push([r3(s.x0), r3(s.y0), r3(s.x1), r3(s.y1), s.color, s.size]);
+    if (drawOutQueue.length >= 14) {
+      flushDrawQueue();
+    } else if (!drawFlushTimer) {
+      drawFlushTimer = setTimeout(flushDrawQueue, 35);
+    }
+  }
+
+  function drawBatchOnCanvas(batch) {
+    for (let i = 0; i < batch.length; i++) {
+      const seg = batch[i];
+      if (!Array.isArray(seg) || seg.length < 6) continue;
+      drawStrokeOnCanvas({
+        x0: seg[0], y0: seg[1], x1: seg[2], y1: seg[3], color: seg[4], size: seg[5]
+      });
+    }
+  }
 
   function initDrawTools() {
     const pal = $('color-palette');
@@ -1310,28 +1412,46 @@
 
     $('btn-clear-canvas').onclick = () => {
       if (!canIDraw) return;
+      drawOutQueue = [];
+      clearTimeout(drawFlushTimer);
+      drawFlushTimer = null;
+      clearCanvasLocal();
       sendToHost({ type: 'DRAW_CLEAR' });
     };
 
-    // Pointer events for smooth Galaxy + iPhone + Mouse drawing
+    // Pointer events for smooth 0ms local + batched QoS-0 remote drawing
     const getNormPt = (e) => {
       const rect = canvas.getBoundingClientRect();
       return {
-        x: (e.clientX - rect.left) / rect.width,
-        y: (e.clientY - rect.top) / rect.height
+        x: clamp((e.clientX - rect.left) / rect.width, 0, 1),
+        y: clamp((e.clientY - rect.top) / rect.height, 0, 1)
       };
     };
 
     canvas.addEventListener('pointerdown', (e) => {
       if (!canIDraw) return;
-      canvas.setPointerCapture(e.pointerId);
+      e.preventDefault();
+      try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
       isDrawing = true;
-      lastPt = getNormPt(e);
+      const pt = getNormPt(e);
+      lastPt = pt;
+      const dotStroke = {
+        x0: pt.x,
+        y0: pt.y,
+        x1: pt.x + 0.0005,
+        y1: pt.y + 0.0005,
+        color: isEraser ? '#ffffff' : brushColor,
+        size: isEraser ? 22 : brushSize
+      };
+      drawStrokeOnCanvas(dotStroke);
+      queueDrawSeg(dotStroke);
     });
 
     canvas.addEventListener('pointermove', (e) => {
       if (!isDrawing || !canIDraw || !lastPt) return;
+      e.preventDefault();
       const pt = getNormPt(e);
+      if (Math.hypot(pt.x - lastPt.x, pt.y - lastPt.y) < 0.004) return;
       const stroke = {
         x0: lastPt.x,
         y0: lastPt.y,
@@ -1341,10 +1461,12 @@
         size: isEraser ? 22 : brushSize
       };
       lastPt = pt;
-      sendToHost({ type: 'DRAW_STROKE', stroke });
+      drawStrokeOnCanvas(stroke);
+      queueDrawSeg(stroke);
     });
 
     const endDraw = () => {
+      if (isDrawing) flushDrawQueue();
       isDrawing = false;
       lastPt = null;
     };
@@ -1619,6 +1741,7 @@
     const def = pluginDefs[id];
     if (!def) return;
     clearAllTimers();
+    lastSnapPhase = null;
     pluginGen++;
     activePlugin = id;
     pluginH = {};
@@ -1639,6 +1762,7 @@
     }
     pluginCleanups.forEach((fn) => { try { fn(); } catch (_) {} });
     pluginCleanups = [];
+    lastSnapPhase = null;
     pluginGen++;
     activePlugin = null;
     $('plugin-root').innerHTML = '';
