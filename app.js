@@ -1,16 +1,11 @@
 (() => {
   'use strict';
 
-  const PEER_PREFIX = 'famgame-20261225-';
-  const PEER_CONFIG = {
-    debug: 1,
-    config: {
-      iceServers: [
-        { urls: 'stun:stun.l.google.com:19302' },
-        { urls: 'stun:stun1.l.google.com:19302' }
-      ]
-    }
-  };
+  const MQTT_PREFIX = 'fg20261225/kimhchul/';
+  const MQTT_BROKERS = [
+    'wss://broker.emqx.io:8084/mqtt',
+    'wss://broker.hivemq.com:8884/mqtt'
+  ];
 
   // ==================== APP STATE ====================
   const state = {
@@ -19,12 +14,13 @@
     myName: '',
     myAvatar: '🧔',
     roomCode: '',
-    peer: null,
-    hostConn: null,       // Guest -> Host DataConnection
-    clientConns: {},      // Host -> { peerId: DataConnection }
+    brokerIdx: 0,
+    mqtt: null,
+    joined: false,
+    lastSeen: {},         // Host -> { playerId: timestamp }
     soundOn: true,
     players: [],          // [{ id, name, avatar, score, isHost }]
-    screen: 'home',       // home | lobby | liar | reaction | balance | draw
+    screen: 'home',       // home | lobby | liar | reaction | balance | draw | plugin
 
     // Game states (synced from host)
     liar: null,
@@ -35,6 +31,9 @@
 
   // Local transient UI states
   let toastTimer = null;
+  let netHeartbeatTimer = null;
+  let netJoinRetryTimer = null;
+  let netJoinTimeout = null;
   let liarTimerInterval = null;
   let reactionGoTime = 0;
   let reactionWaitTimeout = null;
@@ -102,37 +101,69 @@
     playTone(180, 0.25, 'sawtooth', 0.1);
   }
 
-  // ==================== NETWORKING (PeerJS Star) ====================
+  // ==================== NETWORKING (MQTT over WSS Relay) ====================
   function randomCode() {
     return String(Math.floor(1000 + Math.random() * 9000));
+  }
+
+  function randomHex(len = 8) {
+    let s = '';
+    for (let i = 0; i < len; i++) s += Math.floor(Math.random() * 16).toString(16);
+    return s;
+  }
+
+  function topicToHost(code) { return `${MQTT_PREFIX}${code}/toHost`; }
+  function topicFromHost(code) { return `${MQTT_PREFIX}${code}/fromHost`; }
+  function topicToPlayer(code, pid) { return `${MQTT_PREFIX}${code}/to/${pid}`; }
+
+  function mqttPub(topic, obj) {
+    if (!state.mqtt || !state.mqtt.connected) return;
+    try {
+      state.mqtt.publish(topic, JSON.stringify(obj), { qos: 0 });
+    } catch (_) {}
+  }
+
+  function stopNetwork() {
+    clearInterval(netHeartbeatTimer);
+    clearInterval(netJoinRetryTimer);
+    clearTimeout(netJoinTimeout);
+    netHeartbeatTimer = null;
+    netJoinRetryTimer = null;
+    netJoinTimeout = null;
+    if (state.mqtt) {
+      try { state.mqtt.end(true); } catch (_) {}
+      state.mqtt = null;
+    }
+    state.joined = false;
+    state.lastSeen = {};
+  }
+
+  function setConnDot(online) {
+    const dot = $('conn-dot');
+    if (!dot) return;
+    dot.classList.toggle('online', !!online);
+    dot.classList.toggle('offline', !online);
   }
 
   function sendToHost(msg) {
     if (state.isHost) {
       handleHostMessage(state.myId, msg);
-    } else if (state.hostConn && state.hostConn.open) {
-      state.hostConn.send(msg);
+    } else if (state.mqtt && state.mqtt.connected) {
+      mqttPub(topicToHost(state.roomCode), { s: state.myId, m: msg });
     }
   }
 
   function broadcast(msg) {
     if (!state.isHost) return;
-    Object.values(state.clientConns).forEach((conn) => {
-      if (conn && conn.open) {
-        try { conn.send(msg); } catch (_) {}
-      }
-    });
+    mqttPub(topicFromHost(state.roomCode), msg);
     handleClientMessage(msg);
   }
 
   function sendToPlayer(playerId, msg) {
     if (playerId === state.myId) {
       handleClientMessage(msg);
-    } else {
-      const conn = state.clientConns[playerId];
-      if (conn && conn.open) {
-        try { conn.send(msg); } catch (_) {}
-      }
+    } else if (state.isHost) {
+      mqttPub(topicToPlayer(state.roomCode, playerId), msg);
     }
   }
 
@@ -140,96 +171,282 @@
     broadcast({ type: 'PLAYERS', players: state.players });
   }
 
+  function hostRemovePlayer(pid) {
+    const left = state.players.find((p) => p.id === pid);
+    if (!left) return;
+    delete state.lastSeen[pid];
+    state.players = state.players.filter((p) => p.id !== pid);
+    showToast(`${left.name}님이 나갔어요`);
+    syncPlayers();
+    if (activePlugin) {
+      const ld = pluginDefs[activePlugin];
+      if (ld && ld.hostPlayerLeft) {
+        safeCall(() => ld.hostPlayerLeft(gameApi, pluginH, pid));
+      }
+    }
+  }
+
+  function connectHostBroker(brokerIdx) {
+    stopNetwork();
+    state.brokerIdx = brokerIdx;
+    const brokerUrl = MQTT_BROKERS[brokerIdx];
+    const code = state.roomCode;
+    const myId = state.myId;
+
+    const client = window.mqtt.connect(brokerUrl, {
+      clientId: 'fgh_' + myId + '_' + randomHex(4),
+      clean: true,
+      keepalive: 25,
+      reconnectPeriod: 1500,
+      connectTimeout: 6000,
+      will: {
+        topic: topicFromHost(code),
+        payload: JSON.stringify({ type: 'HOST_LEFT' }),
+        qos: 0,
+        retain: false
+      }
+    });
+    state.mqtt = client;
+
+    let openedOnce = false;
+    netJoinTimeout = setTimeout(() => {
+      if (!openedOnce) {
+        if (brokerIdx + 1 < MQTT_BROKERS.length) {
+          $('home-status').textContent = '예비 서버로 연결 중...';
+          connectHostBroker(brokerIdx + 1);
+        } else {
+          stopNetwork();
+          $('btn-create-room').disabled = false;
+          $('home-status').textContent = '서버에 연결할 수 없어요. 인터넷 연결을 확인해 주세요.';
+        }
+      }
+    }, 6500);
+
+    client.on('connect', () => {
+      clearTimeout(netJoinTimeout);
+      setConnDot(true);
+      client.subscribe(topicToHost(code), { qos: 0 }, () => {
+        if (!openedOnce) {
+          openedOnce = true;
+          state.joined = true;
+          state.players = [{
+            id: myId,
+            name: state.myName,
+            avatar: state.myAvatar,
+            score: 0,
+            isHost: true
+          }];
+          $('btn-create-room').disabled = false;
+          $('home-status').textContent = '';
+          enterLobby();
+          playFanfare();
+
+          clearInterval(netHeartbeatTimer);
+          netHeartbeatTimer = setInterval(() => {
+            if (!state.isHost || !state.mqtt || !state.mqtt.connected) return;
+            mqttPub(topicFromHost(code), { type: 'HOST_PING' });
+            const now = Date.now();
+            const stale = state.players
+              .filter((p) => !p.isHost && state.lastSeen[p.id] && now - state.lastSeen[p.id] > 35000)
+              .map((p) => p.id);
+            stale.forEach((pid) => hostRemovePlayer(pid));
+          }, 5000);
+        } else {
+          syncPlayers();
+        }
+      });
+    });
+
+    client.on('message', (_topic, payloadBuf) => {
+      let env;
+      try { env = JSON.parse(payloadBuf.toString()); } catch (_) { return; }
+      if (!env || !env.s || !env.m) return;
+      const senderId = env.s;
+      const data = env.m;
+      if (senderId === state.myId) return;
+
+      state.lastSeen[senderId] = Date.now();
+
+      if (data.type === 'JOIN') {
+        const exists = state.players.find((p) => p.id === senderId);
+        if (!exists) {
+          state.players.push({
+            id: senderId,
+            name: data.name || '가족',
+            avatar: data.avatar || '🙂',
+            score: 0,
+            isHost: false
+          });
+          playTone(660, 0.1, 'sine', 0.12);
+          showToast(`${data.avatar || ''} ${data.name || '가족'}님이 입장했어요!`);
+        } else {
+          exists.name = data.name || exists.name;
+          exists.avatar = data.avatar || exists.avatar;
+        }
+        sendToPlayer(senderId, { type: 'JOIN_ACK', roomCode: code });
+        syncPlayers();
+        sendToPlayer(senderId, { type: 'SYNC_SCREEN', screen: state.screen });
+        if (activePlugin) {
+          sendToPlayer(senderId, { type: 'GAME_ENTER', game: activePlugin });
+          const jd = pluginDefs[activePlugin];
+          if (jd && jd.hostPlayerJoined) {
+            safeCall(() => jd.hostPlayerJoined(gameApi, pluginH, senderId));
+          }
+        }
+      } else if (data.type === 'PING') {
+        if (!state.players.find((p) => p.id === senderId) && data.name) {
+          state.players.push({
+            id: senderId,
+            name: data.name,
+            avatar: data.avatar || '🙂',
+            score: 0,
+            isHost: false
+          });
+          syncPlayers();
+        }
+      } else if (data.type === 'LEAVE') {
+        hostRemovePlayer(senderId);
+      } else {
+        handleHostMessage(senderId, data);
+      }
+    });
+
+    client.on('offline', () => setConnDot(false));
+    client.on('reconnect', () => setConnDot(false));
+    client.on('error', () => setConnDot(false));
+  }
+
   function createRoom() {
+    if (!window.mqtt) {
+      $('home-status').textContent = '네트워크 라이브러리를 불러오는 중이에요. 잠시 후 다시 눌러주세요.';
+      return;
+    }
     const name = $('input-name').value.trim() || '방장';
     state.myName = name;
     state.isHost = true;
     state.roomCode = randomCode();
+    state.myId = 'h_' + randomHex(8);
     saveProfile();
 
     $('home-status').textContent = '방을 만드는 중...';
     $('btn-create-room').disabled = true;
+    connectHostBroker(0);
+  }
 
-    const peerId = PEER_PREFIX + state.roomCode;
-    const peer = new Peer(peerId, PEER_CONFIG);
-    state.peer = peer;
+  function connectGuestBroker(brokerIdx, allowFallback) {
+    stopNetwork();
+    state.brokerIdx = brokerIdx;
+    const brokerUrl = MQTT_BROKERS[brokerIdx];
+    const code = state.roomCode;
+    const myId = state.myId;
 
-    peer.on('open', (id) => {
-      state.myId = id;
-      state.players = [{
-        id,
-        name: state.myName,
-        avatar: state.myAvatar,
-        score: 0,
-        isHost: true
-      }];
-      $('btn-create-room').disabled = false;
-      $('home-status').textContent = '';
-      enterLobby();
-      playFanfare();
-    });
-
-    peer.on('connection', (conn) => {
-      conn.on('data', (data) => {
-        if (data && data.type === 'JOIN') {
-          state.clientConns[conn.peer] = conn;
-          const exists = state.players.find((p) => p.id === conn.peer);
-          if (!exists) {
-            state.players.push({
-              id: conn.peer,
-              name: data.name || '가족',
-              avatar: data.avatar || '🙂',
-              score: 0,
-              isHost: false
-            });
-          } else {
-            exists.name = data.name || exists.name;
-            exists.avatar = data.avatar || exists.avatar;
-          }
-          playTone(660, 0.1, 'sine', 0.12);
-          showToast(`${data.avatar || ''} ${data.name}님이 입장했어요!`);
-          syncPlayers();
-          // Send current screen/game state if already in a game
-          conn.send({ type: 'SYNC_SCREEN', screen: state.screen });
-          if (activePlugin) {
-            conn.send({ type: 'GAME_ENTER', game: activePlugin });
-            const jd = pluginDefs[activePlugin];
-            if (jd && jd.hostPlayerJoined) {
-              safeCall(() => jd.hostPlayerJoined(gameApi, pluginH, conn.peer));
-            }
-          }
-        } else {
-          handleHostMessage(conn.peer, data);
-        }
-      });
-
-      conn.on('close', () => {
-        const left = state.players.find((p) => p.id === conn.peer);
-        delete state.clientConns[conn.peer];
-        state.players = state.players.filter((p) => p.id !== conn.peer);
-        if (left) showToast(`${left.name}님이 나갔어요`);
-        syncPlayers();
-        if (activePlugin) {
-          const ld = pluginDefs[activePlugin];
-          if (ld && ld.hostPlayerLeft) {
-            safeCall(() => ld.hostPlayerLeft(gameApi, pluginH, conn.peer));
-          }
-        }
-      });
-    });
-
-    peer.on('error', (err) => {
-      $('btn-create-room').disabled = false;
-      if (err.type === 'unavailable-id') {
-        peer.destroy();
-        createRoom();
-      } else {
-        $('home-status').textContent = '연결 오류: ' + err.type + ' (다시 시도해 주세요)';
+    const client = window.mqtt.connect(brokerUrl, {
+      clientId: 'fgg_' + myId + '_' + randomHex(4),
+      clean: true,
+      keepalive: 25,
+      reconnectPeriod: 1500,
+      connectTimeout: 6000,
+      will: {
+        topic: topicToHost(code),
+        payload: JSON.stringify({ s: myId, m: { type: 'LEAVE' } }),
+        qos: 0,
+        retain: false
       }
     });
+    state.mqtt = client;
+
+    const sendJoin = () => {
+      mqttPub(topicToHost(code), {
+        s: myId,
+        m: { type: 'JOIN', name: state.myName, avatar: state.myAvatar }
+      });
+    };
+
+    netJoinTimeout = setTimeout(() => {
+      if (!state.joined) {
+        if (allowFallback && brokerIdx + 1 < MQTT_BROKERS.length) {
+          $('home-status').textContent = `방 #${code} 예비 서버에서 찾는 중...`;
+          connectGuestBroker(brokerIdx + 1, true);
+        } else {
+          stopNetwork();
+          $('btn-join-room').disabled = false;
+          $('home-status').textContent = '방을 찾을 수 없어요. 방장 화면이 켜져 있는지와 4자리 코드를 확인해 주세요!';
+        }
+      }
+    }, 6500);
+
+    client.on('connect', () => {
+      setConnDot(true);
+      client.subscribe([topicFromHost(code), topicToPlayer(code, myId)], { qos: 0 }, () => {
+        if (!state.joined) {
+          sendJoin();
+          clearInterval(netJoinRetryTimer);
+          netJoinRetryTimer = setInterval(() => {
+            if (state.joined) {
+              clearInterval(netJoinRetryTimer);
+              return;
+            }
+            sendJoin();
+          }, 1200);
+        } else {
+          mqttPub(topicToHost(code), {
+            s: myId,
+            m: { type: 'PING', name: state.myName, avatar: state.myAvatar }
+          });
+        }
+      });
+    });
+
+    client.on('message', (_topic, payloadBuf) => {
+      let data;
+      try { data = JSON.parse(payloadBuf.toString()); } catch (_) { return; }
+      if (!data) return;
+
+      if (data.type === 'HOST_PING') {
+        setConnDot(true);
+        return;
+      }
+      if (data.type === 'HOST_LEFT') {
+        setConnDot(false);
+        showToast('방장이 방을 나갔어요 😢', 3500);
+        return;
+      }
+
+      if (!state.joined && (data.type === 'JOIN_ACK' || data.type === 'PLAYERS')) {
+        state.joined = true;
+        clearTimeout(netJoinTimeout);
+        clearInterval(netJoinRetryTimer);
+        $('btn-join-room').disabled = false;
+        $('home-status').textContent = '';
+        enterLobby();
+        playFanfare();
+
+        clearInterval(netHeartbeatTimer);
+        netHeartbeatTimer = setInterval(() => {
+          if (state.mqtt && state.mqtt.connected) {
+            mqttPub(topicToHost(code), {
+              s: myId,
+              m: { type: 'PING', name: state.myName, avatar: state.myAvatar }
+            });
+          }
+        }, 5000);
+      }
+
+      if (data.type !== 'JOIN_ACK') {
+        handleClientMessage(data);
+      }
+    });
+
+    client.on('offline', () => setConnDot(false));
+    client.on('reconnect', () => setConnDot(false));
+    client.on('error', () => setConnDot(false));
   }
 
   function joinRoom() {
+    if (!window.mqtt) {
+      $('home-status').textContent = '네트워크 라이브러리를 불러오는 중이에요. 잠시 후 다시 눌러주세요.';
+      return;
+    }
     const code = $('input-room-code').value.trim().replace(/\D/g, '');
     if (code.length !== 4) {
       showToast('4자리 방 코드를 입력해 주세요!');
@@ -239,61 +456,29 @@
     state.myName = name;
     state.isHost = false;
     state.roomCode = code;
+    state.myId = 'g_' + randomHex(8);
     saveProfile();
+
+    const params = new URLSearchParams(window.location.search);
+    const bParam = Number(params.get('b'));
+    const startBroker = (bParam >= 0 && bParam < MQTT_BROKERS.length && params.get('b') !== null) ? bParam : 0;
 
     $('home-status').textContent = `방 #${code}에 연결하는 중...`;
     $('btn-join-room').disabled = true;
-
-    const peer = new Peer(undefined, PEER_CONFIG);
-    state.peer = peer;
-
-    peer.on('open', (id) => {
-      state.myId = id;
-      const conn = peer.connect(PEER_PREFIX + code, { reliable: true });
-      state.hostConn = conn;
-
-      const timeout = setTimeout(() => {
-        if (!conn.open) {
-          $('btn-join-room').disabled = false;
-          $('home-status').textContent = '방을 찾을 수 없어요. 코드를 확인해 주세요!';
-        }
-      }, 9000);
-
-      conn.on('open', () => {
-        clearTimeout(timeout);
-        $('btn-join-room').disabled = false;
-        $('home-status').textContent = '';
-        conn.send({
-          type: 'JOIN',
-          name: state.myName,
-          avatar: state.myAvatar
-        });
-        enterLobby();
-        playFanfare();
-      });
-
-      conn.on('data', (data) => handleClientMessage(data));
-
-      conn.on('close', () => {
-        $('conn-dot').classList.remove('online');
-        $('conn-dot').classList.add('offline');
-        showToast('방장과의 연결이 끊어졌어요 😢', 3500);
-      });
-    });
-
-    peer.on('error', (err) => {
-      $('btn-join-room').disabled = false;
-      $('home-status').textContent = '입장 실패: 방이 없거나 네트워크 오류 (' + err.type + ')';
-    });
+    connectGuestBroker(startBroker, true);
   }
 
   function leaveRoom() {
     if (!confirm('방에서 나갈까요?')) return;
+    if (state.mqtt && state.mqtt.connected && state.roomCode) {
+      if (state.isHost) {
+        mqttPub(topicFromHost(state.roomCode), { type: 'HOST_LEFT' });
+      } else {
+        mqttPub(topicToHost(state.roomCode), { s: state.myId, m: { type: 'LEAVE' } });
+      }
+    }
     clearAllTimers();
-    try { if (state.peer) state.peer.destroy(); } catch (_) {}
-    state.peer = null;
-    state.hostConn = null;
-    state.clientConns = {};
+    stopNetwork();
     state.players = [];
     state.isHost = false;
     state.roomCode = '';
@@ -308,6 +493,11 @@
     clearInterval(drawUiTimer);
   }
 
+  function getJoinUrl() {
+    const extra = state.brokerIdx > 0 ? `&b=${state.brokerIdx}` : '';
+    return `${window.location.origin}${window.location.pathname}?room=${state.roomCode}${extra}`;
+  }
+
   // ==================== LOBBY ====================
   function enterLobby() {
     $('top-room-badge').textContent = `방 #${state.roomCode}`;
@@ -318,7 +508,7 @@
     // Generate QR code
     const qrBox = $('qr-container');
     qrBox.innerHTML = '';
-    const joinUrl = `${window.location.origin}${window.location.pathname}?room=${state.roomCode}`;
+    const joinUrl = getJoinUrl();
     if (window.QRCode) {
       new QRCode(qrBox, {
         text: joinUrl,
@@ -1529,7 +1719,7 @@
     };
 
     $('btn-copy-link').onclick = async () => {
-      const url = `${window.location.origin}${window.location.pathname}?room=${state.roomCode}`;
+      const url = getJoinUrl();
       try {
         await navigator.clipboard.writeText(url);
         showToast('초대 링크를 복사했어요! 가족 단톡방에 붙여넣으세요 📋');
@@ -1623,6 +1813,12 @@
       $('home-status').textContent = `방 #${room} 초대를 받았어요! 이름만 고르고 [입장하기]를 누르세요.`;
     }
   }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && state.mqtt && !state.mqtt.connected && state.roomCode) {
+      try { state.mqtt.reconnect(); } catch (_) {}
+    }
+  });
 
   // Boot
   loadProfile();
