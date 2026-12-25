@@ -1539,7 +1539,7 @@
     };
 
     // Game picker (Host)
-    qsa('.game-tile').forEach((tile) => {
+    qsa('.game-tile[data-game]').forEach((tile) => {
       tile.onclick = () => {
         if (!state.isHost) return;
         const game = tile.dataset.game;
