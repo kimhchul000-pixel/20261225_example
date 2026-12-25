@@ -1,5 +1,9 @@
 // 우리 가족 파티게임 데이터셋 (한국어)
 
+// 플러그인 게임 등록소 (games/*.js 파일이 여기에 자신을 등록합니다)
+window.FAM_GAMES = [];
+window.registerGame = function (def) { window.FAM_GAMES.push(def); };
+
 window.GAME_DATA = {
   avatars: ['🧔', '👩', '👧', '👦', '🐶', '🐱', '🐰', '🐼', '🦊', '🦁', '🦄', '🐸'],
 

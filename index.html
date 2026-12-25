@@ -7,7 +7,7 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>우리 가족 파티게임 🎉</title>
-  <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="style.css?v=2" />
   <!-- PeerJS for Serverless P2P Multiplayer over Wi-Fi -->
   <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
   <!-- QRCode.js for instant camera join -->
@@ -113,6 +113,13 @@
             <span class="game-desc">실시간 그림 퀴즈</span>
           </button>
         </div>
+      </div>
+
+      <div id="host-plugin-picker" class="card hidden">
+        <div class="card-header">
+          <h2>🔥 실시간 액션 게임</h2>
+        </div>
+        <div id="plugin-game-grid" class="game-grid"></div>
       </div>
 
       <div id="guest-wait-msg" class="card wait-card hidden">
@@ -298,6 +305,15 @@
       </div>
     </section>
 
+    <!-- ==================== 7. PLUGIN GAME SCREEN ==================== -->
+    <section id="screen-plugin" class="screen">
+      <div class="game-header">
+        <h2 id="plugin-title">🎮 게임</h2>
+        <button class="btn btn-ghost btn-sm btn-back-lobby host-only hidden">로비로</button>
+      </div>
+      <div id="plugin-root" class="plugin-root"></div>
+    </section>
+
     <!-- ==================== SCOREBOARD MODAL ==================== -->
     <div id="modal-scoreboard" class="modal hidden">
       <div class="modal-backdrop"></div>
@@ -312,7 +328,15 @@
     </div>
   </div>
 
-  <script src="data.js"></script>
-  <script src="app.js"></script>
+  <script src="data.js?v=2"></script>
+  <script src="game-sumo.js?v=2"></script>
+  <script src="game-snake.js?v=2"></script>
+  <script src="game-racing.js?v=2"></script>
+  <script src="game-hockey.js?v=2"></script>
+  <script src="game-bomb.js?v=2"></script>
+  <script src="game-tetris.js?v=2"></script>
+  <script src="game-yut.js?v=2"></script>
+  <script src="game-cooking.js?v=2"></script>
+  <script src="app.js?v=2"></script>
 </body>
 </html>

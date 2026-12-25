@@ -191,6 +191,13 @@
           syncPlayers();
           // Send current screen/game state if already in a game
           conn.send({ type: 'SYNC_SCREEN', screen: state.screen });
+          if (activePlugin) {
+            conn.send({ type: 'GAME_ENTER', game: activePlugin });
+            const jd = pluginDefs[activePlugin];
+            if (jd && jd.hostPlayerJoined) {
+              safeCall(() => jd.hostPlayerJoined(gameApi, pluginH, conn.peer));
+            }
+          }
         } else {
           handleHostMessage(conn.peer, data);
         }
@@ -202,6 +209,12 @@
         state.players = state.players.filter((p) => p.id !== conn.peer);
         if (left) showToast(`${left.name}님이 나갔어요`);
         syncPlayers();
+        if (activePlugin) {
+          const ld = pluginDefs[activePlugin];
+          if (ld && ld.hostPlayerLeft) {
+            safeCall(() => ld.hostPlayerLeft(gameApi, pluginH, conn.peer));
+          }
+        }
       });
     });
 
@@ -288,6 +301,7 @@
   }
 
   function clearAllTimers() {
+    exitPlugin();
     clearInterval(liarTimerInterval);
     clearTimeout(reactionWaitTimeout);
     clearInterval(drawHostTimer);
@@ -317,6 +331,7 @@
     }
 
     $('host-game-picker').classList.toggle('hidden', !state.isHost);
+    $('host-plugin-picker').classList.toggle('hidden', !state.isHost || Object.keys(pluginDefs).length === 0);
     $('guest-wait-msg').classList.toggle('hidden', state.isHost);
     showScreen('lobby');
     renderPlayers();
@@ -368,6 +383,15 @@
   // ==================== HOST MESSAGE ROUTER ====================
   function handleHostMessage(senderId, msg) {
     if (!state.isHost || !msg) return;
+
+    if (msg.type === 'GAME_INPUT') {
+      if (!activePlugin || msg.game !== activePlugin) return;
+      const def = pluginDefs[activePlugin];
+      if (def && def.hostInput) {
+        safeCall(() => def.hostInput(gameApi, pluginH, senderId, msg.data));
+      }
+      return;
+    }
 
     switch (msg.type) {
       case 'LIAR_VOTE': {
@@ -472,6 +496,20 @@
         clearAllTimers();
         showScreen('lobby');
         break;
+
+      // ---- PLUGIN GAMES ----
+      case 'GAME_ENTER':
+        enterPlugin(msg.game);
+        break;
+
+      case 'GAME_MSG': {
+        if (!activePlugin || msg.game !== activePlugin) return;
+        const def = pluginDefs[activePlugin];
+        if (def && def.clientMessage) {
+          safeCall(() => def.clientMessage(gameApi, pluginC, msg.data));
+        }
+        break;
+      }
 
       // ---- LIAR ----
       case 'LIAR_OPEN':
@@ -1188,6 +1226,227 @@
     feed.scrollTop = feed.scrollHeight;
   }
 
+  // ==================== PLUGIN GAME FRAMEWORK ====================
+  const pluginDefs = {};
+  (window.FAM_GAMES || []).forEach((d) => { if (d && d.id) pluginDefs[d.id] = d; });
+  let activePlugin = null;
+  let pluginH = {};
+  let pluginC = {};
+  let pluginCleanups = [];
+  let pluginGen = 0;
+  let wakeLock = null;
+  const PLAYER_COLORS = ['#f43f5e', '#3b82f6', '#22c55e', '#f59e0b', '#a855f7', '#06b6d4', '#ec4899', '#84cc16'];
+
+  function safeCall(fn) {
+    try {
+      return fn();
+    } catch (err) {
+      console.error('[game error]', err);
+      showToast('⚠️ 게임 오류: ' + (err && err.message ? err.message : err), 4000);
+    }
+  }
+
+  function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
+
+  function trackCleanup(fn) { pluginCleanups.push(fn); }
+
+  async function requestWakeLock() {
+    try {
+      if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen');
+    } catch (_) {}
+  }
+  function releaseWakeLock() {
+    try { if (wakeLock) wakeLock.release(); } catch (_) {}
+    wakeLock = null;
+  }
+
+  const gameApi = {
+    get isHost() { return state.isHost; },
+    get myId() { return state.myId; },
+    get players() { return state.players.map((p) => Object.assign({}, p)); },
+    get root() { return $('plugin-root'); },
+    player(id) { return state.players.find((p) => p.id === id) || null; },
+    colorOf(id) {
+      const idx = state.players.findIndex((p) => p.id === id);
+      return PLAYER_COLORS[(idx < 0 ? 0 : idx) % PLAYER_COLORS.length];
+    },
+    send(data) { sendToHost({ type: 'GAME_INPUT', game: activePlugin, data }); },
+    broadcast(data) { if (state.isHost) broadcast({ type: 'GAME_MSG', game: activePlugin, data }); },
+    sendTo(pid, data) { if (state.isHost) sendToPlayer(pid, { type: 'GAME_MSG', game: activePlugin, data }); },
+    addScore(pid, n) { if (state.isHost) addScore(pid, n); },
+    syncScores() { if (state.isHost) syncPlayers(); },
+    toast: (m, ms) => showToast(m, ms),
+    tone: (f, d, t, v) => playTone(f, d, t, v),
+    fanfare: () => playFanfare(),
+    buzzer: () => playBuzzer(),
+    escape: (s) => escapeHtml(s),
+    clamp,
+    interval(fn, ms) {
+      const gen = pluginGen;
+      const id = setInterval(() => { if (gen === pluginGen) safeCall(fn); }, ms);
+      trackCleanup(() => clearInterval(id));
+      return id;
+    },
+    timeout(fn, ms) {
+      const gen = pluginGen;
+      const id = setTimeout(() => { if (gen === pluginGen) safeCall(fn); }, ms);
+      trackCleanup(() => clearTimeout(id));
+      return id;
+    },
+    raf(fn) {
+      const gen = pluginGen;
+      let on = true;
+      let failed = false;
+      const step = (t) => {
+        if (!on || gen !== pluginGen) return;
+        try { fn(t); } catch (err) {
+          if (!failed) { failed = true; console.error('[game raf error]', err); showToast('⚠️ 게임 오류: ' + err.message, 4000); }
+        }
+        requestAnimationFrame(step);
+      };
+      requestAnimationFrame(step);
+      const stop = () => { on = false; };
+      trackCleanup(stop);
+      return stop;
+    },
+    listen(target, ev, fn, opts) {
+      target.addEventListener(ev, fn, opts);
+      trackCleanup(() => target.removeEventListener(ev, fn, opts));
+    },
+    joystick(el, cb) {
+      el.classList.add('fg-joy');
+      el.innerHTML = '<div class="fg-joy-knob"></div>';
+      const knob = el.firstChild;
+      let active = null;
+      let cx = 0, cy = 0, R = 1;
+      const set = (x, y) => {
+        knob.style.transform = `translate(${x * R}px, ${y * R}px)`;
+        cb({ x, y });
+      };
+      const move = (e) => {
+        if (e.pointerId !== active) return;
+        let dx = (e.clientX - cx) / R;
+        let dy = (e.clientY - cy) / R;
+        const m = Math.hypot(dx, dy);
+        if (m > 1) { dx /= m; dy /= m; }
+        set(dx, dy);
+      };
+      const end = (e) => {
+        if (e.pointerId !== active) return;
+        active = null;
+        set(0, 0);
+      };
+      gameApi.listen(el, 'pointerdown', (e) => {
+        e.preventDefault();
+        active = e.pointerId;
+        try { el.setPointerCapture(e.pointerId); } catch (_) {}
+        const r = el.getBoundingClientRect();
+        cx = r.left + r.width / 2;
+        cy = r.top + r.height / 2;
+        R = (r.width / 2) * 0.62;
+        move(e);
+      });
+      gameApi.listen(el, 'pointermove', move);
+      gameApi.listen(el, 'pointerup', end);
+      gameApi.listen(el, 'pointercancel', end);
+    },
+    async tilt(cb) {
+      try {
+        if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
+          const r = await DeviceOrientationEvent.requestPermission();
+          if (r !== 'granted') return false;
+        }
+      } catch (_) { return false; }
+      if (typeof DeviceOrientationEvent === 'undefined') return false;
+      gameApi.listen(window, 'deviceorientation', (e) => {
+        if (e.gamma == null || e.beta == null) return;
+        cb({ x: clamp(e.gamma / 30, -1, 1), y: clamp((e.beta - 35) / 30, -1, 1) });
+      });
+      return true;
+    },
+    async shake(cb) {
+      try {
+        if (typeof DeviceMotionEvent !== 'undefined' && typeof DeviceMotionEvent.requestPermission === 'function') {
+          const r = await DeviceMotionEvent.requestPermission();
+          if (r !== 'granted') return false;
+        }
+      } catch (_) { return false; }
+      if (typeof DeviceMotionEvent === 'undefined') return false;
+      let last = 0;
+      gameApi.listen(window, 'devicemotion', (e) => {
+        const a = e.accelerationIncludingGravity;
+        if (!a || a.x == null) return;
+        const mag = Math.sqrt(a.x * a.x + a.y * a.y + a.z * a.z);
+        const now = Date.now();
+        if (mag > 24 && now - last > 900) {
+          last = now;
+          cb(mag);
+        }
+      });
+      return true;
+    }
+  };
+  window.FAM_API = gameApi;
+
+  function enterPlugin(id) {
+    const def = pluginDefs[id];
+    if (!def) return;
+    clearAllTimers();
+    pluginGen++;
+    activePlugin = id;
+    pluginH = {};
+    pluginC = {};
+    $('plugin-title').textContent = `${def.emoji || '🎮'} ${def.title || id}`;
+    $('plugin-root').innerHTML = '';
+    showScreen('plugin');
+    requestWakeLock();
+    if (def.clientEnter) safeCall(() => def.clientEnter(gameApi, pluginC));
+  }
+
+  function exitPlugin() {
+    if (!activePlugin) return;
+    const def = pluginDefs[activePlugin];
+    if (def) {
+      if (state.isHost && def.hostStop) safeCall(() => def.hostStop(gameApi, pluginH));
+      if (def.clientLeave) safeCall(() => def.clientLeave(gameApi, pluginC));
+    }
+    pluginCleanups.forEach((fn) => { try { fn(); } catch (_) {} });
+    pluginCleanups = [];
+    pluginGen++;
+    activePlugin = null;
+    $('plugin-root').innerHTML = '';
+    releaseWakeLock();
+  }
+
+  function hostLaunchPlugin(id) {
+    const def = pluginDefs[id];
+    if (!def || !state.isHost) return;
+    const minP = def.minPlayers || 1;
+    if (state.players.length < minP) {
+      showToast(`최소 ${minP}명이 필요해요!`);
+      return;
+    }
+    broadcast({ type: 'GAME_ENTER', game: id });
+    if (def.hostStart) safeCall(() => def.hostStart(gameApi, pluginH));
+  }
+
+  function initPluginTiles() {
+    const grid = $('plugin-game-grid');
+    grid.innerHTML = '';
+    Object.values(pluginDefs).forEach((def) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'game-tile';
+      btn.innerHTML = `
+        <span class="game-emoji">${escapeHtml(def.emoji || '🎮')}</span>
+        <span class="game-title">${escapeHtml(def.title || def.id)}</span>
+        <span class="game-desc">${escapeHtml(def.desc || '')}</span>
+      `;
+      btn.onclick = () => hostLaunchPlugin(def.id);
+      grid.appendChild(btn);
+    });
+  }
+
   // ==================== PROFILE & INIT ====================
   function escapeHtml(str) {
     return String(str)
@@ -1370,6 +1629,7 @@
   initAvatars();
   initLiarCategories();
   initDrawTools();
+  initPluginTiles();
   bindEvents();
   checkUrlRoom();
 })();
