@@ -1,0 +1,318 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0f172a" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>우리 가족 파티게임 🎉</title>
+  <link rel="stylesheet" href="style.css" />
+  <!-- PeerJS for Serverless P2P Multiplayer over Wi-Fi -->
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <!-- QRCode.js for instant camera join -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+</head>
+<body>
+  <div id="app">
+    <!-- Top Bar (visible when in room) -->
+    <header id="top-bar" class="top-bar hidden">
+      <div class="top-left">
+        <span id="top-room-badge" class="room-badge">방 #----</span>
+        <span id="conn-dot" class="conn-dot online" title="연결 상태"></span>
+      </div>
+      <div class="top-right">
+        <button id="btn-scoreboard" class="icon-btn" title="점수판">🏆</button>
+        <button id="btn-sound" class="icon-btn" title="효과음 켜기/끄기">🔊</button>
+        <button id="btn-leave" class="icon-btn danger" title="방 나가기">✕</button>
+      </div>
+    </header>
+
+    <!-- Toast Notification -->
+    <div id="toast" class="toast hidden"></div>
+
+    <!-- ==================== 1. HOME SCREEN ==================== -->
+    <section id="screen-home" class="screen active">
+      <div class="hero">
+        <div class="hero-emoji">🎉</div>
+        <h1>우리 가족 파티게임</h1>
+        <p class="subtitle">갤럭시 · 아이폰 모두 OK! 같은 와이파이에서 바로 시작해요</p>
+      </div>
+
+      <div class="card profile-card">
+        <label class="field-label">내 캐릭터 &amp; 이름</label>
+        <div id="avatar-picker" class="avatar-picker"></div>
+        <div class="preset-chips">
+          <button type="button" class="chip" data-name="아빠" data-avatar="🧔">🧔 아빠</button>
+          <button type="button" class="chip" data-name="엄마" data-avatar="👩">👩 엄마</button>
+          <button type="button" class="chip" data-name="딸" data-avatar="👧">👧 딸</button>
+          <button type="button" class="chip" data-name="아들" data-avatar="👦">👦 아들</button>
+        </div>
+        <input id="input-name" type="text" class="text-input" maxlength="10" placeholder="닉네임을 입력하세요 (예: 아빠)" autocomplete="off" />
+      </div>
+
+      <div class="home-actions">
+        <button id="btn-create-room" class="btn btn-primary btn-lg">
+          <span class="btn-icon">🏠</span>
+          <span>새 방 만들기 (방장)</span>
+        </button>
+
+        <div class="divider"><span>또는 방 코드로 참여</span></div>
+
+        <div class="join-row">
+          <input id="input-room-code" type="tel" inputmode="numeric" pattern="[0-9]*" maxlength="4" class="text-input code-input" placeholder="4자리 코드" autocomplete="off" />
+          <button id="btn-join-room" class="btn btn-accent">입장하기</button>
+        </div>
+      </div>
+
+      <p id="home-status" class="status-text"></p>
+    </section>
+
+    <!-- ==================== 2. LOBBY SCREEN ==================== -->
+    <section id="screen-lobby" class="screen">
+      <div class="card room-info-card">
+        <div class="room-code-wrap">
+          <span class="field-label">방 코드</span>
+          <div id="lobby-room-code" class="big-code">----</div>
+        </div>
+        <div id="qr-container" class="qr-box"></div>
+        <p class="hint-text">카메라로 QR을 찍거나 4자리 코드를 입력하세요</p>
+        <button id="btn-copy-link" class="btn btn-ghost btn-sm">🔗 초대 링크 복사</button>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>참여 중인 가족 (<span id="player-count">0</span>명)</h2>
+        </div>
+        <ul id="lobby-player-list" class="player-list"></ul>
+      </div>
+
+      <div id="host-game-picker" class="card hidden">
+        <div class="card-header">
+          <h2>🎮 할 게임을 고르세요</h2>
+        </div>
+        <div class="game-grid">
+          <button class="game-tile" data-game="liar">
+            <span class="game-emoji">🎭</span>
+            <span class="game-title">라이어 게임</span>
+            <span class="game-desc">거짓말쟁이 찾기 (3인+)</span>
+          </button>
+          <button class="game-tile" data-game="reaction">
+            <span class="game-emoji">⚡</span>
+            <span class="game-title">번개 반사신경</span>
+            <span class="game-desc">초록불에 먼저 터치!</span>
+          </button>
+          <button class="game-tile" data-game="balance">
+            <span class="game-emoji">⚖️</span>
+            <span class="game-title">가족 밸런스</span>
+            <span class="game-desc">우리 가족 텔레파시</span>
+          </button>
+          <button class="game-tile" data-game="draw">
+            <span class="game-emoji">🎨</span>
+            <span class="game-title">캐치마인드</span>
+            <span class="game-desc">실시간 그림 퀴즈</span>
+          </button>
+        </div>
+      </div>
+
+      <div id="guest-wait-msg" class="card wait-card hidden">
+        <div class="spinner"></div>
+        <p>방장이 게임을 고르고 있어요...</p>
+      </div>
+    </section>
+
+    <!-- ==================== 3. LIAR GAME SCREEN ==================== -->
+    <section id="screen-liar" class="screen">
+      <div class="game-header">
+        <h2>🎭 라이어 게임</h2>
+        <button class="btn btn-ghost btn-sm btn-back-lobby host-only hidden">로비로</button>
+      </div>
+
+      <!-- Setup (Host) -->
+      <div id="liar-setup" class="card hidden">
+        <h3>주제를 선택하세요</h3>
+        <div id="liar-categories" class="category-grid"></div>
+        <button id="btn-liar-start" class="btn btn-primary btn-lg mt-12">라운드 시작!</button>
+      </div>
+
+      <!-- Role Reveal & Discussion -->
+      <div id="liar-play" class="hidden">
+        <div class="card secret-card" id="liar-secret-card">
+          <div id="liar-category-badge" class="pill">주제: -</div>
+          <div id="liar-secret-cover" class="secret-cover">
+            <div class="secret-icon">🙈</div>
+            <p>다른 사람이 못 보게<br /><strong>터치해서 내 제시어 확인</strong></p>
+          </div>
+          <div id="liar-secret-content" class="secret-content hidden">
+            <div id="liar-role-label" class="role-label">당신은 시민입니다</div>
+            <div id="liar-word-text" class="secret-word">떡볶이</div>
+            <p id="liar-role-tip" class="hint-text">다시 터치하면 숨겨져요</p>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="timer-row">
+            <span>🗣️ 돌아가며 한 마디씩 설명해요!</span>
+            <span id="liar-timer" class="timer-badge">02:00</span>
+          </div>
+          <div id="liar-turn-order" class="order-chips"></div>
+          <button id="btn-liar-to-vote" class="btn btn-accent btn-lg mt-12 host-only hidden">투표 시작하기 🗳️</button>
+        </div>
+      </div>
+
+      <!-- Voting -->
+      <div id="liar-vote" class="card hidden">
+        <h3>🗳️ 누가 라이어일까요?</h3>
+        <p class="hint-text">라이어라고 생각되는 사람을 선택하세요</p>
+        <div id="liar-vote-list" class="vote-list"></div>
+        <p id="liar-vote-progress" class="status-text"></p>
+      </div>
+
+      <!-- Result -->
+      <div id="liar-result" class="card hidden">
+        <div id="liar-result-banner" class="result-banner"></div>
+        <div id="liar-result-details" class="result-details"></div>
+        <div id="liar-guess-controls" class="host-only hidden mt-12">
+          <p class="hint-text">라이어가 제시어를 말로 맞혔나요? (역전 찬스!)</p>
+          <div class="btn-row">
+            <button id="btn-liar-guessed-yes" class="btn btn-danger">라이어 정답 (+3점)</button>
+            <button id="btn-liar-guessed-no" class="btn btn-primary">시민 승리 (+2점)</button>
+          </div>
+        </div>
+        <div id="liar-next-controls" class="host-only hidden mt-12">
+          <button id="btn-liar-again" class="btn btn-primary btn-lg">다음 라운드 🎭</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== 4. REACTION DUEL SCREEN ==================== -->
+    <section id="screen-reaction" class="screen">
+      <div class="game-header">
+        <h2>⚡ 번개 반사신경</h2>
+        <span id="reaction-round-badge" class="pill">1 / 3 라운드</span>
+        <button class="btn btn-ghost btn-sm btn-back-lobby host-only hidden">로비로</button>
+      </div>
+
+      <div id="reaction-pad" class="reaction-pad state-idle">
+        <div id="reaction-emoji" class="reaction-emoji">⚡</div>
+        <div id="reaction-text" class="reaction-text">방장이 시작을 누르면<br />곧 시작됩니다!</div>
+        <div id="reaction-sub" class="reaction-sub">초록색으로 바뀌는 순간 터치하세요</div>
+      </div>
+
+      <div id="reaction-host-bar" class="host-only hidden mt-12">
+        <button id="btn-reaction-start" class="btn btn-primary btn-lg">라운드 시작!</button>
+      </div>
+
+      <div id="reaction-results-card" class="card mt-12 hidden">
+        <h3>🏁 이번 라운드 기록</h3>
+        <ul id="reaction-results-list" class="rank-list"></ul>
+      </div>
+    </section>
+
+    <!-- ==================== 5. BALANCE GAME SCREEN ==================== -->
+    <section id="screen-balance" class="screen">
+      <div class="game-header">
+        <h2>⚖️ 가족 밸런스</h2>
+        <button class="btn btn-ghost btn-sm btn-back-lobby host-only hidden">로비로</button>
+      </div>
+
+      <div class="card balance-card">
+        <div id="balance-q-num" class="pill">질문 #1</div>
+        <h3 id="balance-prompt" class="balance-prompt">둘 중 하나를 고르세요!</h3>
+
+        <div class="balance-options">
+          <button id="btn-balance-a" class="balance-btn option-a">
+            <span class="opt-tag">A</span>
+            <span id="balance-text-a" class="opt-text">-</span>
+          </button>
+          <div class="vs-badge">VS</div>
+          <button id="btn-balance-b" class="balance-btn option-b">
+            <span class="opt-tag">B</span>
+            <span id="balance-text-b" class="opt-text">-</span>
+          </button>
+        </div>
+
+        <p id="balance-progress" class="status-text mt-12"></p>
+      </div>
+
+      <div id="balance-result" class="card hidden">
+        <div id="balance-telepathy" class="telepathy-banner hidden">🎉 가족 텔레파시 성공! 전원 +2점!</div>
+        <div class="balance-bars">
+          <div class="bar-group">
+            <div class="bar-label"><span id="res-label-a">A</span> <strong id="res-pct-a">0%</strong></div>
+            <div class="bar-track"><div id="res-bar-a" class="bar-fill fill-a"></div></div>
+            <div id="res-voters-a" class="voter-chips"></div>
+          </div>
+          <div class="bar-group">
+            <div class="bar-label"><span id="res-label-b">B</span> <strong id="res-pct-b">0%</strong></div>
+            <div class="bar-track"><div id="res-bar-b" class="bar-fill fill-b"></div></div>
+            <div id="res-voters-b" class="voter-chips"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="host-only hidden mt-12">
+        <button id="btn-balance-next" class="btn btn-primary btn-lg">다음 질문 🎲</button>
+      </div>
+    </section>
+
+    <!-- ==================== 6. CATCHMIND (DRAW) SCREEN ==================== -->
+    <section id="screen-draw" class="screen">
+      <div class="game-header">
+        <h2>🎨 캐치마인드</h2>
+        <span id="draw-timer" class="timer-badge">60초</span>
+        <button class="btn btn-ghost btn-sm btn-back-lobby host-only hidden">로비로</button>
+      </div>
+
+      <div class="draw-banner">
+        <span id="draw-role-info">출제자: -</span>
+        <span id="draw-word-badge" class="word-badge hidden">-</span>
+      </div>
+
+      <div class="canvas-wrap">
+        <canvas id="draw-canvas" width="600" height="450"></canvas>
+      </div>
+
+      <!-- Drawer Tools -->
+      <div id="draw-tools" class="draw-tools hidden">
+        <div id="color-palette" class="color-palette"></div>
+        <div class="tool-actions">
+          <button id="btn-size-s" class="tool-btn active" data-size="4">●</button>
+          <button id="btn-size-m" class="tool-btn" data-size="10">⬤</button>
+          <button id="btn-eraser" class="tool-btn" title="지우개">🧽</button>
+          <button id="btn-clear-canvas" class="tool-btn danger" title="전체 지우기">🗑️</button>
+        </div>
+      </div>
+
+      <!-- Guesser Input & Feed -->
+      <div class="card draw-chat-card">
+        <div id="draw-feed" class="draw-feed"></div>
+        <form id="draw-guess-form" class="guess-row">
+          <input id="input-guess" type="text" class="text-input" placeholder="정답을 입력하세요!" autocomplete="off" />
+          <button type="submit" class="btn btn-accent">전송</button>
+        </form>
+      </div>
+
+      <div id="draw-host-next" class="host-only hidden mt-12">
+        <button id="btn-draw-next" class="btn btn-primary btn-lg">다음 출제자로 넘기기 ➡️</button>
+      </div>
+    </section>
+
+    <!-- ==================== SCOREBOARD MODAL ==================== -->
+    <div id="modal-scoreboard" class="modal hidden">
+      <div class="modal-backdrop"></div>
+      <div class="modal-content card">
+        <div class="card-header">
+          <h2>🏆 우리 가족 점수판</h2>
+          <button id="btn-close-score" class="icon-btn">✕</button>
+        </div>
+        <ul id="scoreboard-list" class="rank-list"></ul>
+        <button id="btn-reset-scores" class="btn btn-ghost btn-sm mt-12 host-only hidden">점수 초기화</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="data.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
