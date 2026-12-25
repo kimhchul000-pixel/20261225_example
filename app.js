@@ -116,10 +116,36 @@
   function topicFromHost(code) { return `${MQTT_PREFIX}${code}/fromHost`; }
   function topicToPlayer(code, pid) { return `${MQTT_PREFIX}${code}/to/${pid}`; }
 
-  function mqttPub(topic, obj) {
+  let lastSnapPubAt = 0;
+  let lastSnapPhase = null;
+
+  function isVolatileSnapshot(msg) {
+    if (!msg) return false;
+    if (msg.type === 'HOST_PING' || msg.type === 'PING') return true;
+    if (msg.type === 'GAME_MSG' && msg.data && typeof msg.data === 'object') {
+      const t = msg.data.t;
+      if (t === 'state' || t === 'snap' || t === 's' || t === 'tick' || t === 'board' || t === 'boards') {
+        const ph = msg.data.phase || msg.data.p || null;
+        if (ph !== null && ph !== lastSnapPhase) {
+          lastSnapPhase = ph;
+          return false; // phase transition -> send immediately with QoS 1
+        }
+        return true;
+      }
+    }
+    if (msg.type === 'GAME_INPUT' && msg.data && typeof msg.data === 'object') {
+      const t = msg.data.t;
+      if (t === 'in' || t === 'input' || t === 'move' || t === 'pos' || t === 'steer' || t === 'board') {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function mqttPub(topic, obj, qos = 0) {
     if (!state.mqtt || !state.mqtt.connected) return;
     try {
-      state.mqtt.publish(topic, JSON.stringify(obj), { qos: 0 });
+      state.mqtt.publish(topic, JSON.stringify(obj), { qos });
     } catch (_) {}
   }
 
@@ -149,13 +175,23 @@
     if (state.isHost) {
       handleHostMessage(state.myId, msg);
     } else if (state.mqtt && state.mqtt.connected) {
-      mqttPub(topicToHost(state.roomCode), { s: state.myId, m: msg });
+      const qos = isVolatileSnapshot(msg) ? 0 : 1;
+      mqttPub(topicToHost(state.roomCode), { s: state.myId, m: msg }, qos);
     }
   }
 
   function broadcast(msg) {
     if (!state.isHost) return;
-    mqttPub(topicFromHost(state.roomCode), msg);
+    const isSnap = isVolatileSnapshot(msg);
+    if (isSnap) {
+      const now = performance.now();
+      if (now - lastSnapPubAt >= 55) {
+        lastSnapPubAt = now;
+        mqttPub(topicFromHost(state.roomCode), msg, 0);
+      }
+    } else {
+      mqttPub(topicFromHost(state.roomCode), msg, 1);
+    }
     handleClientMessage(msg);
   }
 
@@ -163,7 +199,8 @@
     if (playerId === state.myId) {
       handleClientMessage(msg);
     } else if (state.isHost) {
-      mqttPub(topicToPlayer(state.roomCode, playerId), msg);
+      const qos = isVolatileSnapshot(msg) ? 0 : 1;
+      mqttPub(topicToPlayer(state.roomCode, playerId), msg, qos);
     }
   }
 
@@ -225,7 +262,7 @@
     client.on('connect', () => {
       clearTimeout(netJoinTimeout);
       setConnDot(true);
-      client.subscribe(topicToHost(code), { qos: 0 }, () => {
+      client.subscribe(topicToHost(code), { qos: 1 }, () => {
         if (!openedOnce) {
           openedOnce = true;
           state.joined = true;
@@ -377,7 +414,7 @@
 
     client.on('connect', () => {
       setConnDot(true);
-      client.subscribe([topicFromHost(code), topicToPlayer(code, myId)], { qos: 0 }, () => {
+      client.subscribe([topicFromHost(code), topicToPlayer(code, myId)], { qos: 1 }, () => {
         if (!state.joined) {
           sendJoin();
           clearInterval(netJoinRetryTimer);
@@ -387,7 +424,7 @@
               return;
             }
             sendJoin();
-          }, 1200);
+          }, 700);
         } else {
           mqttPub(topicToHost(code), {
             s: myId,
